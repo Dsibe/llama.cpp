@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   # =========================================================================
-  # 0. BUILD WEB UI ONCE FOR ALL JOBS (Synced master uses ui/apps/chat/dist)
+  # 0. BUILD WEB UI ONCE FOR ALL JOBS
   # =========================================================================
   ui-build:
     name: Build Web UI
@@ -38,7 +38,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: ui/apps/chat/dist
+          path: tools/ui/dist
 
       - name: Install Ninja
         run: choco install ninja
@@ -141,7 +141,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: ui/apps/chat/dist
+          path: tools/ui/dist
 
       - name: Install Ninja
         run: choco install ninja
@@ -259,7 +259,7 @@ jobs:
 
   # =========================================================================
   # 3. MACOS INTEL X64 (13.3+, replaces removed upstream release.yml job)
-  #    NO Homebrew / NO ccache-action (Intel bottles dropped Sept 2026!)
+  #    NO Homebrew / NO ccache-action (avoids 1-hour build from source)
   # =========================================================================
   macos-x64:
     name: macOS Intel x64 (13.3+)
@@ -277,7 +277,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: ui/apps/chat/dist
+          path: tools/ui/dist
 
       - name: Build macOS Intel x64 Binaries
         run: |
@@ -288,7 +288,22 @@ jobs:
             -DCMAKE_INSTALL_RPATH='@loader_path' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DGGML_CCACHE=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
             -DGGML_METAL=OFF \
+            -DGGML_BLAS=ON \
+            -DGGML_BLAS_VENDOR=Apple \
+            -DGGML_SSE42=ON \
+            -DGGML_AVX=ON \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DGGML_BMI2=ON \
+            -DGGML_AVX_VNNI=OFF \
+            -DGGML_AVX512=OFF \
+            -DGGML_AVX512_VBMI=OFF \
+            -DGGML_AVX512_VNNI=OFF \
+            -DGGML_AVX512_BF16=OFF \
             -DLLAMA_BUILD_BORINGSSL=ON \
             -DLLAMA_BUILD_SERVER=ON \
             -DLLAMA_BUILD_TOOLS=ON \
@@ -313,7 +328,8 @@ jobs:
 
   # =========================================================================
   # 4. MACOS LEGACY INTEL X64 (10.15+ Catalina, BLAS=OFF, Metal=OFF)
-  #    NO Homebrew / NO ccache-action (Intel bottles dropped Sept 2026!)
+  #    - GGML_ACCELERATE=OFF prevents Accelerate.framework from linking on <13.3
+  #    - NO Homebrew / NO ccache-action (avoids 1-hour build from source)
   # =========================================================================
   macos-legacy-intel:
     name: macOS Legacy Intel x64 (10.15+)
@@ -331,7 +347,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: ui/apps/chat/dist
+          path: tools/ui/dist
 
       - name: Build macOS Legacy Binaries
         run: |
@@ -343,6 +359,7 @@ jobs:
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DGGML_CCACHE=OFF \
             -DGGML_BLAS=OFF \
+            -DGGML_ACCELERATE=OFF \
             -DGGML_METAL=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=ON \
@@ -414,7 +431,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: ui/apps/chat/dist
+          path: tools/ui/dist
 
       - name: Restore GCC ${{ matrix.gcc_version }} APT cache
         id: cache_gcc
