@@ -28,13 +28,13 @@ permissions:
   contents: read
 
 env:
-  # NOTE: LLAMA_BUILD_TOOLS=ON is REQUIRED because tools/server and tools/mtmd
-  # are gated under add_subdirectory(tools). Passing `--target llama-server` to
-  # `cmake --build` ensures only llama-server and its static deps are compiled.
-  # - BUILD_SHARED_LIBS=OFF + GGML_BACKEND_DL=OFF + GGML_CPU_ALL_VARIANTS=OFF => single static binary
-  # - GGML_RPC=OFF, LLAMA_CONNECT=OFF => no RPC server / WebRTC download
-  # - LLAMA_BUILD_UI=OFF, LLAMA_USE_PREBUILT_UI=OFF => empty UI (no HF download)
-  # - LLAMA_OPENSSL=OFF, LLAMA_BUILD_BORINGSSL=OFF => plain http://127.0.0.1 loopback, clean export compliance
+  # MAS single-file static configuration:
+  # - LLAMA_BUILD_TOOLS=ON is required to traverse tools/server subdirectory
+  # - --target llama-server ensures only the server and its static deps are compiled
+  # - BUILD_SHARED_LIBS=OFF + GGML_BACKEND_DL=OFF + GGML_CPU_ALL_VARIANTS=OFF => single static Mach-O
+  # - GGML_RPC=OFF, LLAMA_CONNECT=OFF => no RPC server or WebRTC binary
+  # - LLAMA_BUILD_UI=OFF, LLAMA_USE_PREBUILT_UI=OFF => empty web UI (no HF network fetch)
+  # - LLAMA_OPENSSL=OFF, LLAMA_BUILD_BORINGSSL=OFF => plain 127.0.0.1 HTTP loopback
   MAS_COMMON_CMAKE_ARGS: >-
     -DCMAKE_BUILD_TYPE=Release
     -DBUILD_SHARED_LIBS=OFF
@@ -71,7 +71,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
 
-      # Safe on macOS arm64 (Homebrew still provides prebuilt arm64 bottles)
+      # Homebrew still provides prebuilt bottles on Apple Silicon runners
       - name: Setup ccache
         uses: ggml-org/ccache-action@v1.2.24
         with:
@@ -138,7 +138,7 @@ jobs:
 
   # =========================================================================
   # 2. macOS Intel Modern (x86_64) — AVX2/FMA/F16C/BMI2 + Accelerate BLAS
-  #    NO Homebrew / NO ccache-action (Intel bottles dropped Sept 2026!)
+  #    NO Homebrew / NO ccache-action (avoids 1-hour build from source)
   # =========================================================================
   macos-x64:
     name: MAS llama-bin-macos-x64 (13.3+, AVX2 + Accelerate)
@@ -226,7 +226,8 @@ jobs:
 
   # =========================================================================
   # 3. macOS Intel Legacy (x86_64) — 10.15+, SSE4.2 only, BLAS=OFF, Metal=OFF
-  #    NO Homebrew / NO ccache-action (Intel bottles dropped Sept 2026!)
+  #    - GGML_ACCELERATE=OFF prevents Accelerate.framework from linking on <13.3
+  #    - Verification guards ggml object files against %ymm and inspects symbols
   # =========================================================================
   macos-legacy-x64:
     name: MAS llama-bin-macos-legacy-x64 (10.15+, SSE4.2)
@@ -249,6 +250,7 @@ jobs:
             -DGGML_CCACHE=OFF \
             -DGGML_METAL=OFF \
             -DGGML_BLAS=OFF \
+            -DGGML_ACCELERATE=OFF \
             -DGGML_SSE42=ON \
             -DGGML_AVX=OFF \
             -DGGML_AVX2=OFF \
@@ -263,7 +265,7 @@ jobs:
 
           cmake --build build --config Release --target llama-server -j "$(sysctl -n hw.logicalcpu)"
 
-      - name: Verify Static Binary (arch, linkage, minos, no AVX/AVX2)
+      - name: Verify Static Binary (arch, linkage, minos, no AVX/AVX2 in ggml)
         run: |
           set -euo pipefail
           BIN="build/bin/llama-server"
@@ -274,7 +276,7 @@ jobs:
           file "$BIN"
           lipo -archs "$BIN" | grep -qx "x86_64"
 
-          echo "=== otool -L (system libraries/frameworks ONLY) ==="
+          echo "=== otool -L (must ONLY list /usr/lib/*, NO Accelerate.framework!) ==="
           otool -L "$BIN"
           BAD_DEPS=$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' || true)
           if [[ -n "$BAD_DEPS" ]]; then
@@ -282,14 +284,43 @@ jobs:
             echo "$BAD_DEPS"
             exit 1
           fi
+          if otool -L "$BIN" | grep -q "Accelerate.framework"; then
+            echo "::error::Accelerate.framework is still linked in legacy-x64 (breaks macOS < 13.3)!"
+            exit 1
+          fi
 
           echo "=== Deployment target (minos) ==="
           otool -l "$BIN" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX'
 
-          echo "=== Guard against accidental AVX/AVX2/AVX-512 (ymm/zmm registers) ==="
-          if otool -tvV "$BIN" | grep -qE '%[yz]mm[0-9]+'; then
-            echo "::error::Found AVX/AVX2/AVX-512 instructions in legacy SSE4.2 binary!"
+          echo "=== Guard: ggml object files must contain ZERO %ymm/%zmm ==="
+          GGML_BAD=0
+          while IFS= read -r obj; do
+            if otool -tvV "$obj" | grep -qE '%[yz]mm[0-9]+'; then
+              echo "::error::AVX/AVX2/AVX-512 found in ggml object: $obj"
+              otool -tvV "$obj" | grep -E '%[yz]mm[0-9]+' | head -n 5 || true
+              GGML_BAD=1
+            fi
+          done < <(find build/ggml -name '*.o')
+          if [[ "$GGML_BAD" -ne 0 ]]; then
             exit 1
+          fi
+
+          echo "=== Symbols in final llama-server containing %ymm/%zmm ==="
+          SIMD_SYMS=$(otool -tvV "$BIN" | awk '
+            /^[^ \t].*:$/ { fn = $0; next }
+            /%[yz]mm[0-9]+/ { if (!seen[fn]++) print fn }
+          ' || true)
+          if [[ -n "$SIMD_SYMS" ]]; then
+            echo "$SIMD_SYMS"
+            NON_WUFFS=$(echo "$SIMD_SYMS" | grep -vi 'wuffs' || true)
+            if [[ -n "$NON_WUFFS" ]]; then
+              echo "::error::Unexpected non-wuffs symbols contain AVX/AVX2/AVX-512:"
+              echo "$NON_WUFFS"
+              exit 1
+            fi
+            echo "OK: Only runtime CPUID-dispatched wuffs symbols contain AVX2."
+          else
+            echo "OK: Zero symbols contain %ymm or %zmm."
           fi
 
           echo "=== Smoke test ==="
